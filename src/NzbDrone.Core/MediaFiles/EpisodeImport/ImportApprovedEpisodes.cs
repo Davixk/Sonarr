@@ -83,6 +83,23 @@ namespace NzbDrone.Core.MediaFiles.EpisodeImport
 
                 try
                 {
+                    // fork28: the one choke point every import path goes through. ManualImport builds its decision
+                    // with NO rejections (stock: the caller is the authority), so a file the probe proved is not
+                    // media was imported whenever a resolver force-imported it past the automatic rejection. Refuse
+                    // it here too, with the same retraceable reason ParseableMediaSpecification gives.
+                    var unparseableMessage = ParseableMediaSpecification.GetRejectionMessage(localEpisode);
+
+                    if (unparseableMessage != null)
+                    {
+                        _logger.Warn("Refusing to import {0}: {1}", localEpisode.Path, unparseableMessage);
+
+                        importResults.Add(new ImportResult(
+                            new ImportDecision(localEpisode, new ImportRejection(ImportRejectionReason.UnparseableMedia, unparseableMessage)),
+                            unparseableMessage));
+
+                        continue;
+                    }
+
                     // check if already imported
                     if (importResults.SelectMany(r => r.ImportDecision.LocalEpisode.Episodes)
                                          .Select(e => e.Id)

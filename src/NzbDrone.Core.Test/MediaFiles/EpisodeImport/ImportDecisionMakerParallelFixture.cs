@@ -242,6 +242,11 @@ namespace NzbDrone.Core.Test.MediaFiles.EpisodeImport
             {
                 return TimeSpan.FromMinutes(30);
             }
+
+            public string TakeUnparseableReason(string filename)
+            {
+                return null;
+            }
         }
 
         // Forces the probes to complete in reverse input order so that a naive implementation that
@@ -302,6 +307,11 @@ namespace NzbDrone.Core.Test.MediaFiles.EpisodeImport
             {
                 return TimeSpan.FromMinutes(30);
             }
+
+            public string TakeUnparseableReason(string filename)
+            {
+                return null;
+            }
         }
 
         // Blocks one specific file's probe until the latch is released, representing an ffprobe stuck in
@@ -332,6 +342,11 @@ namespace NzbDrone.Core.Test.MediaFiles.EpisodeImport
             public TimeSpan? GetRunTime(string filename)
             {
                 return TimeSpan.FromMinutes(30);
+            }
+
+            public string TakeUnparseableReason(string filename)
+            {
+                return null;
             }
         }
     }

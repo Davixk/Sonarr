@@ -58,6 +58,7 @@ namespace NzbDrone.Core.MediaFiles.EpisodeImport.Aggregation
             if (isMediaFile && (!localEpisode.ExistingFile || _configService.EnableMediaInfo))
             {
                 localEpisode.MediaInfo = _videoFileInfoReader.GetMediaInfo(localEpisode.Path);
+                localEpisode.UnparseableReason = localEpisode.MediaInfo == null ? _videoFileInfoReader.TakeUnparseableReason(localEpisode.Path) : null;
             }
 
             foreach (var augmenter in _augmenters)
