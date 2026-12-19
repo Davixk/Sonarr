@@ -19,6 +19,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve image owner
+        # GHCR repository paths must be lowercase; derive it from the repository owner.
+        run: echo "IMAGE_OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -36,6 +40,6 @@ jobs:
           file: Dockerfile.lanefix
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/davixk/sonarr:v4.0.18.2978-fork28
+          tags: ghcr.io/${{ env.IMAGE_OWNER }}/sonarr:v4.0.18.2978-fork29
           cache-from: type=gha
           cache-to: type=gha,mode=max

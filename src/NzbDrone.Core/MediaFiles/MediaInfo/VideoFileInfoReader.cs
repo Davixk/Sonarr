@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -31,7 +30,16 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
         private readonly IDiskProvider _diskProvider;
         private readonly Logger _logger;
         private readonly List<FFProbePixelFormat> _pixelFormats;
-        private readonly ConcurrentDictionary<string, string> _unparseableReasons = new ();
+
+        // fork29: the last unparseable classification made on THIS thread, read back by the same thread right after
+        // its own GetMediaInfo call. One slot per thread instead of fork28's per-path map, which kept an entry
+        // forever for every unparseable path probed by a caller that never takes the reason (disk scan,
+        // media-info refresh, sample detection).
+        [ThreadStatic]
+        private static string _lastUnparseablePath;
+
+        [ThreadStatic]
+        private static string _lastUnparseableReason;
 
         public const int MINIMUM_MEDIA_INFO_SCHEMA_REVISION = 8;
         public const int CURRENT_MEDIA_INFO_SCHEMA_REVISION = 11;
@@ -87,7 +95,8 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
 
             // TODO: Cache media info by path, mtime and length so we don't need to read files multiple times
 
-            _unparseableReasons.TryRemove(filename, out _);
+            _lastUnparseablePath = null;
+            _lastUnparseableReason = null;
 
             try
             {
@@ -101,7 +110,8 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
 
                 if (unparseableReason != null)
                 {
-                    _unparseableReasons[filename] = unparseableReason;
+                    _lastUnparseablePath = filename;
+                    _lastUnparseableReason = unparseableReason;
                     _logger.Warn("Not a valid media file, ffprobe could not parse it: {0} ({1})", filename, unparseableReason);
 
                     return null;
@@ -189,10 +199,21 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
         }
 
         // fork28: returns (and clears) the reason the most recent probe of this file found it unparseable, or null
-        // if that probe did not classify it so. Callers read it right after their own GetMediaInfo call.
+        // if that probe did not classify it so. Callers read it right after their own GetMediaInfo call, on the same
+        // thread (fork29).
         public string TakeUnparseableReason(string filename)
         {
-            return _unparseableReasons.TryRemove(filename, out var reason) ? reason : null;
+            if (_lastUnparseablePath != filename)
+            {
+                return null;
+            }
+
+            var reason = _lastUnparseableReason;
+
+            _lastUnparseablePath = null;
+            _lastUnparseableReason = null;
+
+            return reason;
         }
 
         // fork28: a probe is UNPARSEABLE only when ffprobe ran to completion (we did not kill it at the deadline),

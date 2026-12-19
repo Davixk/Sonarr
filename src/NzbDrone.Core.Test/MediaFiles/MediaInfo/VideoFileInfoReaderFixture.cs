@@ -166,6 +166,28 @@ namespace NzbDrone.Core.Test.MediaFiles.MediaInfo
             ExceptionVerification.ExpectedWarns(1);
         }
 
+        // fork29: callers that never take the reason (disk scan, media-info refresh, sample detection) must not leave
+        // per-path state behind. Only the latest classification on a thread is kept, so it is bounded.
+        [Test]
+        public void should_keep_only_the_latest_unparseable_classification()
+        {
+            var bytes = new byte[1024 * 1024];
+            new System.Random(4396).NextBytes(bytes);
+
+            var first = GetTempFilePath() + "-a.mkv";
+            var second = GetTempFilePath() + "-b.mkv";
+            File.WriteAllBytes(first, bytes);
+            File.WriteAllBytes(second, bytes);
+
+            Subject.GetMediaInfo(first).Should().BeNull();
+            Subject.GetMediaInfo(second).Should().BeNull();
+
+            Subject.TakeUnparseableReason(first).Should().BeNull("a later probe replaced it; nothing is kept per path");
+            Subject.TakeUnparseableReason(second).Should().Contain("Invalid data found when processing input");
+
+            ExceptionVerification.ExpectedWarns(2);
+        }
+
         [Test]
         public void should_not_classify_a_valid_file_as_unparseable()
         {

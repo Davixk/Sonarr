@@ -228,6 +228,85 @@ namespace NzbDrone.Core.Test.Download.CompletedDownloadServiceTests
             messages.Should().NotContain(m => m.Contains("consecutive attempts"));
         }
 
+        private void GivenASingleRejectedFile(bool rejectedImportServiceFails = false)
+        {
+            GivenImportResults(new List<ImportResult>
+                           {
+                               new ImportResult(
+                                   new ImportDecision(
+                                       new LocalEpisode { Path = @"C:\TestPath\Droned.S01E01.mkv", Episodes = { _episode1 } },
+                                       new ImportRejection(ImportRejectionReason.NotCustomFormatUpgrade, "Identical release already imported (same size and custom formats); not replacing on probe noise")),
+                                   "Identical release already imported (same size and custom formats); not replacing on probe noise")
+                           });
+
+            Mocker.GetMock<IRejectedImportService>()
+                  .Setup(s => s.Process(It.IsAny<TrackedDownload>(), It.IsAny<ImportResult>()))
+                  .Returns<TrackedDownload, ImportResult>((t, r) =>
+                  {
+                      if (rejectedImportServiceFails)
+                      {
+                          t.Fail("failed");
+                      }
+                      else
+                      {
+                          t.Warn(new TrackedDownloadStatusMessage(t.DownloadItem.Title, r.Errors));
+                      }
+
+                      return true;
+                  });
+        }
+
+        // fork29: a single-file download whose only file is rejected went through RejectedImportService, which warns
+        // and returns, leaving the download ImportPending. ImportPending is imported again on EVERY monitored-downloads
+        // pass and never reaches Check, so fork20's 3-strike terminal flag never applied: the download was re-scanned
+        // and re-probed (two ffprobe spawns) every minute forever. Live: ~550 identical-release rejections did this on
+        // sonarr-debrid, ~1,100 ffprobe spawns a minute. It must land ImportBlocked like the multi-file path does.
+        [Test]
+        public void should_block_a_single_rejected_file_instead_of_leaving_it_import_pending()
+        {
+            GivenASingleRejectedFile();
+
+            Subject.Import(_trackedDownload);
+
+            _trackedDownload.State.Should().Be(TrackedDownloadState.ImportBlocked);
+            _trackedDownload.StatusMessages.SelectMany(m => m.Messages).Should().Contain(m => m.Contains("Identical release already imported"));
+        }
+
+        [Test]
+        public void should_stop_re_probing_a_single_rejected_file_after_repeated_failures()
+        {
+            GivenASingleRejectedFile();
+            GivenSeriesMatch();
+
+            for (var pass = 0; pass < 10; pass++)
+            {
+                // Each monitored-downloads pass: Check revives a blocked download, then only ImportPending imports.
+                Subject.Check(_trackedDownload);
+
+                if (_trackedDownload.State == TrackedDownloadState.ImportPending)
+                {
+                    Subject.Import(_trackedDownload);
+                }
+            }
+
+            Mocker.GetMock<IDownloadedEpisodesImportService>()
+                  .Verify(v => v.DecidePath(It.IsAny<string>(), It.IsAny<ImportMode>(), It.IsAny<Series>(), It.IsAny<DownloadClientItem>()), Times.Exactly(3));
+
+            _trackedDownload.ImportFailedPermanently.Should().BeTrue();
+            _trackedDownload.State.Should().Be(TrackedDownloadState.ImportBlocked);
+        }
+
+        // A rejection that FAILS the download (the DV exclusion) keeps its failed state; it is not turned into a block.
+        [Test]
+        public void should_keep_a_failed_single_rejection_failed()
+        {
+            GivenASingleRejectedFile(rejectedImportServiceFails: true);
+
+            Subject.Import(_trackedDownload);
+
+            _trackedDownload.State.Should().Be(TrackedDownloadState.FailedPending);
+        }
+
         [Test]
         public void should_not_revive_a_permanently_import_failed_download()
         {

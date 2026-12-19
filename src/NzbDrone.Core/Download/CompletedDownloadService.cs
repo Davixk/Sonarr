@@ -349,6 +349,16 @@ namespace NzbDrone.Core.Download
 
                 if (_rejectedImportService.Process(trackedDownload, firstResult))
                 {
+                    // fork29: a warned (not failed) single-file rejection used to return here still ImportPending.
+                    // ImportPending is imported again on every monitored-downloads pass without going through Check,
+                    // so the fork20 terminal flag above never applied and the download was re-scanned and re-probed
+                    // every minute forever. Block it like the multi-file path below, so Check governs the retry and
+                    // stops it at the cap. A failed download (FailedPending) keeps its state.
+                    if (trackedDownload.State == TrackedDownloadState.ImportPending)
+                    {
+                        trackedDownload.State = TrackedDownloadState.ImportBlocked;
+                    }
+
                     return;
                 }
             }
