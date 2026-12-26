@@ -19,7 +19,7 @@ namespace NzbDrone.Core.History
         List<EpisodeHistory> FindDownloadHistory(int idSeriesId, QualityModel quality);
         void DeleteForSeries(List<int> seriesIds);
         List<EpisodeHistory> Since(DateTime date, EpisodeHistoryEventType? eventType);
-        PagingSpec<EpisodeHistory> GetPaged(PagingSpec<EpisodeHistory> pagingSpec, int[] languages, int[] qualities);
+        PagingSpec<EpisodeHistory> GetPaged(PagingSpec<EpisodeHistory> pagingSpec, int[] eventTypes, int[] languages, int[] qualities);
     }
 
     public class HistoryRepository : BasicRepository<EpisodeHistory>, IHistoryRepository
@@ -122,21 +122,49 @@ namespace NzbDrone.Core.History
             }).OrderBy(h => h.Date).ToList();
         }
 
-        public PagingSpec<EpisodeHistory> GetPaged(PagingSpec<EpisodeHistory> pagingSpec, int[] languages, int[] qualities)
+        public PagingSpec<EpisodeHistory> GetPaged(PagingSpec<EpisodeHistory> pagingSpec, int[] eventTypes, int[] languages, int[] qualities)
         {
-            pagingSpec.Records = GetPagedRecords(PagedBuilder(languages, qualities), pagingSpec, PagedQuery);
+            pagingSpec.Records = GetPagedRecords(PagedBuilder(eventTypes, languages, qualities), pagingSpec, PagedQuery);
 
-            var countTemplate = $"SELECT COUNT(*) FROM (SELECT /**select**/ FROM \"{TableMapping.Mapper.TableNameMapping(typeof(EpisodeHistory))}\" /**join**/ /**innerjoin**/ /**leftjoin**/ /**where**/ /**groupby**/ /**having**/) AS \"Inner\"";
-            pagingSpec.TotalRecords = GetPagedRecordCount(PagedBuilder(languages, qualities).Select(typeof(EpisodeHistory)), pagingSpec, countTemplate);
+            // fork31: count History alone. The stock count wrapped "SELECT History.*" joined to Series and Episodes in a
+            // subquery, which cost one Series and one Episodes lookup per matching row: ~8 s for the 450k grabbed rows of a
+            // 1M-row History table, ~16 s unfiltered, and a large share of the 76 s a single history page took live. Every
+            // history filter is on a History column, and CleanupOrphanedHistoryItems (daily housekeeping) deletes rows whose
+            // series or episode is gone, so the joins only ever excluded orphans younger than a day.
+            pagingSpec.TotalRecords = GetPagedRecordCount(AddHistoryFilters(Builder(), eventTypes, languages, qualities, false).SelectCount(), pagingSpec);
 
             return pagingSpec;
         }
 
-        private SqlBuilder PagedBuilder(int[] languages, int[] qualities)
+        private SqlBuilder PagedBuilder(int[] eventTypes, int[] languages, int[] qualities)
         {
             var builder = Builder()
                 .Join<EpisodeHistory, Series>((h, a) => h.SeriesId == a.Id)
                 .Join<EpisodeHistory, Episode>((h, a) => h.EpisodeId == a.Id);
+
+            return AddHistoryFilters(builder, eventTypes, languages, qualities, true);
+        }
+
+        private SqlBuilder AddHistoryFilters(SqlBuilder builder, int[] eventTypes, int[] languages, int[] qualities, bool forPage)
+        {
+            if (eventTypes is { Length: > 0 })
+            {
+                var table = TableMapping.Mapper.TableNameMapping(typeof(EpisodeHistory));
+
+                // fork31: one type is an equality, so a page walks IX_History_EventType_Date in date order and stops after
+                // one page. Several types cannot be read from that index in date order; left alone the planner (measured
+                // on the SQLite 3.53 this image ships) chose IX_History_EventType and sorted every matching row (~55 s at
+                // 1M rows). The unary plus keeps the IN list out of index selection so the page walks IX_History_Date
+                // instead and stops after one page. The count keeps the plain IN, which the EventType indexes cover.
+                if (eventTypes.Length == 1)
+                {
+                    builder.Where($"\"{table}\".\"EventType\" = {eventTypes[0]}");
+                }
+                else
+                {
+                    builder.Where($"{(forPage ? "+" : string.Empty)}\"{table}\".\"EventType\" IN ({string.Join(", ", eventTypes)})");
+                }
+            }
 
             if (languages is { Length: > 0 })
             {

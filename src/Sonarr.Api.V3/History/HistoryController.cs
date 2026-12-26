@@ -74,11 +74,6 @@ namespace Sonarr.Api.V3.History
                 "date",
                 SortDirection.Descending);
 
-            if (eventTypes != null && eventTypes.Any())
-            {
-                pagingSpec.FilterExpressions.Add(v => eventTypes.Contains((int)v.EventType));
-            }
-
             if (episodeId.HasValue)
             {
                 pagingSpec.FilterExpressions.Add(h => h.EpisodeId == episodeId);
@@ -94,7 +89,7 @@ namespace Sonarr.Api.V3.History
                 pagingSpec.FilterExpressions.Add(h => seriesIds.Contains(h.SeriesId));
             }
 
-            return pagingSpec.ApplyToPage(h => _historyService.Paged(pagingSpec, languages, quality), h => MapToResource(h, includeSeries, includeEpisode));
+            return pagingSpec.ApplyToPage(h => _historyService.Paged(pagingSpec, eventTypes, languages, quality), h => MapToResource(h, includeSeries, includeEpisode));
         }
 
         [HttpGet("since")]

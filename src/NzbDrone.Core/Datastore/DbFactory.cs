@@ -105,6 +105,11 @@ namespace NzbDrone.Core.Datastore
                 return conn;
             });
 
+            if (migrationContext.MigrationType == MigrationType.Main && connectionInfo.DatabaseType == DatabaseType.SQLite)
+            {
+                HistoryQueryTuning.Apply(db);
+            }
+
             return db;
         }
 
