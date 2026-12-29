@@ -650,5 +650,38 @@ namespace NzbDrone.Core.Test.IndexerSearchTests
             allCriteria.Last().As<SingleEpisodeSearchCriteria>().SeasonNumber.Should().Be(2);
             allCriteria.Last().As<SingleEpisodeSearchCriteria>().EpisodeNumber.Should().Be(3);
         }
+
+        // fork32: an anime season search keeps the results of one pass per episode until the end, so all passes must share
+        // one pool, otherwise each pass still holds its own copy of every episode and file.
+        [Test]
+        public async Task season_search_for_anime_should_share_episodes_between_its_passes()
+        {
+            WithEpisodes();
+            _xemSeries.SeriesType = SeriesTypes.Anime;
+
+            var allCriteria = WatchForSearchCriteria();
+
+            await Subject.SeasonSearch(_xemSeries.Id, 4, false, true, false, false);
+
+            allCriteria.Should().HaveCountGreaterThan(2);
+            allCriteria.Select(c => c.EpisodePool).Distinct().Should().ContainSingle();
+        }
+
+        [Test]
+        public async Task separate_searches_should_not_share_episodes()
+        {
+            WithEpisodes();
+            _xemSeries.SeriesType = SeriesTypes.Anime;
+
+            var allCriteria = WatchForSearchCriteria();
+
+            await Subject.SeasonSearch(_xemSeries.Id, 7, false, true, false, false);
+            var first = allCriteria.First().EpisodePool;
+            allCriteria.Clear();
+
+            await Subject.SeasonSearch(_xemSeries.Id, 7, false, true, false, false);
+
+            allCriteria.Should().NotContain(c => ReferenceEquals(c.EpisodePool, first));
+        }
     }
 }

@@ -289,5 +289,37 @@ namespace NzbDrone.Core.Test.Download.DownloadApprovedReportsTests
 
             ExceptionVerification.ExpectedWarns(1);
         }
+
+        // A download client that refuses an add (qBittorrent "Fails." or any HTTP error, SABnzbd HTTP error or
+        // status:false) surfaces as a DownloadClientException. The next result of the SAME search must be tried.
+        [TestCase(DownloadProtocol.Torrent)]
+        [TestCase(DownloadProtocol.Usenet)]
+        public async Task should_grab_the_next_season_pack_when_the_client_refuses_the_first(DownloadProtocol protocol)
+        {
+            var season = new List<Episode> { GetEpisode(1), GetEpisode(2), GetEpisode(3) };
+            var refused = GetRemoteEpisode(season, new QualityModel(Quality.WEBDL1080p), protocol);
+            var alsoRefused = GetRemoteEpisode(season, new QualityModel(Quality.WEBDL1080p), protocol);
+            var accepted = GetRemoteEpisode(season, new QualityModel(Quality.HDTV720p), protocol);
+            var notNeeded = GetRemoteEpisode(season, new QualityModel(Quality.HDTV720p), protocol);
+
+            Mocker.GetMock<IDownloadService>()
+                  .Setup(s => s.DownloadReport(It.Is<RemoteEpisode>(r => r == refused || r == alsoRefused), null))
+                  .Throws(new DownloadClientException("Download client failed to add torrent by url"));
+
+            var result = await Subject.ProcessDecisions(new List<DownloadDecision>
+            {
+                new DownloadDecision(refused),
+                new DownloadDecision(alsoRefused),
+                new DownloadDecision(accepted),
+                new DownloadDecision(notNeeded)
+            });
+
+            result.Grabbed.Should().ContainSingle().Which.RemoteEpisode.Should().BeSameAs(accepted);
+            result.Pending.Should().BeEmpty();
+
+            Mocker.GetMock<IDownloadService>().Verify(v => v.DownloadReport(notNeeded, null), Times.Never());
+
+            ExceptionVerification.ExpectedWarns(2);
+        }
     }
 }

@@ -67,6 +67,7 @@ namespace NzbDrone.Core.DecisionEngine
             }
 
             var reportNumber = 1;
+            var episodePool = searchCriteria?.EpisodePool ?? new EpisodePool();
 
             foreach (var report in reports)
             {
@@ -112,6 +113,8 @@ namespace NzbDrone.Core.DecisionEngine
                         }
                         else
                         {
+                            remoteEpisode.Episodes = episodePool.Share(remoteEpisode.Episodes);
+
                             _aggregationService.Augment(remoteEpisode);
 
                             remoteEpisode.CustomFormats = _formatCalculator.ParseCustomFormat(remoteEpisode, remoteEpisode.Release.Size);

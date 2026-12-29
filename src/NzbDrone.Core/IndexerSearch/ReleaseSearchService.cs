@@ -314,7 +314,7 @@ namespace NzbDrone.Core.IndexerSearch
             }
         }
 
-        private async Task<List<DownloadDecision>> SearchSingle(Series series, Episode episode, bool monitoredOnly, bool userInvokedSearch, bool interactiveSearch)
+        private async Task<List<DownloadDecision>> SearchSingle(Series series, Episode episode, bool monitoredOnly, bool userInvokedSearch, bool interactiveSearch, EpisodePool episodePool = null)
         {
             var mappings = GetSceneEpisodeMappings(series, episode);
 
@@ -325,6 +325,7 @@ namespace NzbDrone.Core.IndexerSearch
                 var searchSpec = Get<SingleEpisodeSearchCriteria>(series, mapping, monitoredOnly, userInvokedSearch, interactiveSearch);
                 searchSpec.SeasonNumber = mapping.SeasonNumber;
                 searchSpec.EpisodeNumber = mapping.EpisodeNumber;
+                searchSpec.EpisodePool = episodePool ?? searchSpec.EpisodePool;
 
                 var decisions = await Dispatch(indexer => indexer.Fetch(searchSpec), searchSpec);
                 downloadDecisions.AddRange(decisions);
@@ -344,9 +345,11 @@ namespace NzbDrone.Core.IndexerSearch
             return DeDupeDecisions(downloadDecisions);
         }
 
-        private async Task<List<DownloadDecision>> SearchAnime(Series series, Episode episode, bool monitoredOnly, bool userInvokedSearch, bool interactiveSearch, bool isSeasonSearch = false)
+        private async Task<List<DownloadDecision>> SearchAnime(Series series, Episode episode, bool monitoredOnly, bool userInvokedSearch, bool interactiveSearch, bool isSeasonSearch = false, EpisodePool episodePool = null)
         {
             var searchSpec = Get<AnimeEpisodeSearchCriteria>(series, new List<Episode> { episode }, monitoredOnly, userInvokedSearch, interactiveSearch);
+
+            searchSpec.EpisodePool = episodePool ?? searchSpec.EpisodePool;
 
             searchSpec.IsSeasonSearch = isSeasonSearch;
 
@@ -383,7 +386,7 @@ namespace NzbDrone.Core.IndexerSearch
                     continue;
                 }
 
-                downloadDecisions.AddRange(await SearchSingle(series, episode, monitoredOnly, userInvokedSearch, interactiveSearch));
+                downloadDecisions.AddRange(await SearchSingle(series, episode, monitoredOnly, userInvokedSearch, interactiveSearch, searchSpec.EpisodePool));
             }
 
             return DeDupeDecisions(downloadDecisions);
@@ -417,7 +420,7 @@ namespace NzbDrone.Core.IndexerSearch
 
             foreach (var episode in episodesToSearch)
             {
-                downloadDecisions.AddRange(await SearchAnime(series, episode, monitoredOnly, userInvokedSearch, interactiveSearch, true));
+                downloadDecisions.AddRange(await SearchAnime(series, episode, monitoredOnly, userInvokedSearch, interactiveSearch, true, searchSpec.EpisodePool));
             }
 
             return DeDupeDecisions(downloadDecisions);

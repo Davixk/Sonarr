@@ -347,5 +347,33 @@ namespace NzbDrone.Core.Test.DecisionEngineTests
             result.Should().HaveCount(1);
             result.First().Rejections.First().Message.Should().Contain("12345");
         }
+
+        // fork32: parsing returns freshly queried episodes for every release; the decisions of one search must share them.
+        [Test]
+        public void should_share_episodes_between_the_releases_of_a_search()
+        {
+            GivenSpecifications(_pass1);
+
+            Mocker.GetMock<IParsingService>()
+                  .Setup(c => c.Map(It.IsAny<ParsedEpisodeInfo>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<SearchCriteriaBase>()))
+                  .Returns(() => new RemoteEpisode
+                  {
+                      Series = new Series(),
+                      Episodes = Enumerable.Range(1, 73).Select(i => new Episode { Id = i, EpisodeFileId = i }).ToList()
+                  });
+
+            _reports = Enumerable.Range(1, 5).Select(i => new ReleaseInfo { Title = $"The.Office.S03.DVDRip.XviD-GRP{i}" }).ToList();
+
+            var criteria = new SeasonSearchCriteria { Series = new Series(), Episodes = new List<Episode>(), SceneTitles = new List<string>() };
+            _pass1.Setup(c => c.IsSatisfiedBy(It.IsAny<RemoteEpisode>(), criteria)).Returns(DownloadSpecDecision.Accept);
+
+            var firstPass = Subject.GetSearchDecision(_reports, criteria).ToList();
+            var secondPass = Subject.GetSearchDecision(_reports, criteria).ToList();
+
+            var episodes = firstPass.Concat(secondPass).SelectMany(d => d.RemoteEpisode.Episodes).ToList();
+
+            episodes.Should().HaveCount(10 * 73);
+            episodes.Distinct(ReferenceEqualityComparer.Instance).Should().HaveCount(73);
+        }
     }
 }
