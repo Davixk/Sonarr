@@ -13,6 +13,8 @@ namespace NzbDrone.Core.Download
         IDownloadClient GetDownloadClient(DownloadProtocol downloadProtocol, int indexerId = 0, bool filterBlockedClients = false, HashSet<int> tags = null);
         IEnumerable<IDownloadClient> GetDownloadClients(bool filterBlockedClients = false);
         IDownloadClient Get(int id);
+        bool IsGrabPaused(DownloadProtocol downloadProtocol, int indexerId = 0, HashSet<int> tags = null);
+        bool IsProtocolPaused(DownloadProtocol downloadProtocol);
     }
 
     public class DownloadClientProvider : IProvideDownloadClient
@@ -20,11 +22,13 @@ namespace NzbDrone.Core.Download
         private readonly Logger _logger;
         private readonly IDownloadClientFactory _downloadClientFactory;
         private readonly IDownloadClientStatusService _downloadClientStatusService;
+        private readonly IDownloadClientGrabPauseService _grabPauseService;
         private readonly IIndexerFactory _indexerFactory;
         private readonly ICached<int> _lastUsedDownloadClient;
 
         public DownloadClientProvider(IDownloadClientStatusService downloadClientStatusService,
                                       IDownloadClientFactory downloadClientFactory,
+                                      IDownloadClientGrabPauseService grabPauseService,
                                       IIndexerFactory indexerFactory,
                                       ICacheManager cacheManager,
                                       Logger logger)
@@ -32,6 +36,7 @@ namespace NzbDrone.Core.Download
             _logger = logger;
             _downloadClientFactory = downloadClientFactory;
             _downloadClientStatusService = downloadClientStatusService;
+            _grabPauseService = grabPauseService;
             _indexerFactory = indexerFactory;
             _lastUsedDownloadClient = cacheManager.GetCache<int>(GetType(), "lastDownloadClientId");
         }
@@ -43,6 +48,8 @@ namespace NzbDrone.Core.Download
             tags ??= new HashSet<int>();
 
             var blockedProviders = new HashSet<int>(_downloadClientStatusService.GetBlockedProviders().Select(v => v.ProviderId));
+            blockedProviders.UnionWith(_grabPauseService.GetPausedClients() ?? new HashSet<int>());
+
             var availableProviders = _downloadClientFactory.GetAvailableProviders().Where(v => v.Protocol == downloadProtocol).ToList();
 
             if (!availableProviders.Any())
@@ -50,11 +57,7 @@ namespace NzbDrone.Core.Download
                 return null;
             }
 
-            var matchingTagsClients = availableProviders.Where(i => i.Definition.Tags.Intersect(tags).Any()).ToList();
-
-            availableProviders = matchingTagsClients.Count > 0 ?
-                matchingTagsClients :
-                availableProviders.Where(i => i.Definition.Tags.Empty()).ToList();
+            availableProviders = FilterByTags(availableProviders, tags);
 
             if (!availableProviders.Any())
             {
@@ -130,6 +133,49 @@ namespace NzbDrone.Core.Download
         public IDownloadClient Get(int id)
         {
             return _downloadClientFactory.GetAvailableProviders().Single(d => d.Definition.Id == id);
+        }
+
+        // True when every client that could take this release is in a grab pause, so trying it would only waste an indexer grab.
+        public bool IsGrabPaused(DownloadProtocol downloadProtocol, int indexerId = 0, HashSet<int> tags = null)
+        {
+            var pausedClients = _grabPauseService.GetPausedClients();
+
+            if (pausedClients == null || pausedClients.Count == 0)
+            {
+                return false;
+            }
+
+            var clients = FilterByTags(_downloadClientFactory.GetAvailableProviders().Where(v => v.Protocol == downloadProtocol).ToList(), tags ?? new HashSet<int>());
+
+            if (indexerId > 0 && _indexerFactory.Find(indexerId) is { DownloadClientId: > 0 } indexer)
+            {
+                clients = clients.Where(c => c.Definition.Id == indexer.DownloadClientId).ToList();
+            }
+
+            return clients.Any() && clients.All(c => pausedClients.Contains(c.Definition.Id));
+        }
+
+        public bool IsProtocolPaused(DownloadProtocol downloadProtocol)
+        {
+            var pausedClients = _grabPauseService.GetPausedClients();
+
+            if (pausedClients == null || pausedClients.Count == 0)
+            {
+                return false;
+            }
+
+            var clients = _downloadClientFactory.GetAvailableProviders().Where(v => v.Protocol == downloadProtocol).ToList();
+
+            return clients.Any() && clients.All(c => pausedClients.Contains(c.Definition.Id));
+        }
+
+        private static List<IDownloadClient> FilterByTags(List<IDownloadClient> clients, HashSet<int> tags)
+        {
+            var matchingTagsClients = clients.Where(i => i.Definition.Tags.Intersect(tags).Any()).ToList();
+
+            return matchingTagsClients.Count > 0 ?
+                matchingTagsClients :
+                clients.Where(i => i.Definition.Tags.Empty()).ToList();
         }
 
         private IEnumerable<IDownloadClient> FilterBlockedDownloadClients(IEnumerable<IDownloadClient> clients)

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using NLog;
+using NzbDrone.Common.Cache;
 using NzbDrone.Common.Crypto;
 using NzbDrone.Common.Extensions;
 using NzbDrone.Core.Configuration;
@@ -38,6 +39,8 @@ namespace NzbDrone.Core.Download.Pending
                                          IHandle<EpisodeGrabbedEvent>,
                                          IHandle<RssSyncCompleteEvent>
     {
+        private const int DEFAULT_RETRY_LIMIT = 50;
+
         private readonly IIndexerStatusService _indexerStatusService;
         private readonly IPendingReleaseRepository _repository;
         private readonly ISeriesService _seriesService;
@@ -49,8 +52,20 @@ namespace NzbDrone.Core.Download.Pending
         private readonly IRemoteEpisodeAggregationService _aggregationService;
         private readonly IDownloadClientFactory _downloadClientFactory;
         private readonly IIndexerFactory _indexerFactory;
+        private readonly IProvideDownloadClient _downloadClientProvider;
         private readonly IEventAggregator _eventAggregator;
+        private readonly ICached<RemoteEpisode> _queueEpisodes;
         private readonly Logger _logger;
+
+        private int _lastRetriedId;
+
+        // fork33: how many held episodes one RSS sync retries, so a long outage doesn't end in one big flood (0 = no limit).
+        public static int RetryLimit => GetLimit("PENDING_RETRY_LIMIT", DEFAULT_RETRY_LIMIT);
+
+        public static int GetLimit(string name, int defaultValue)
+        {
+            return int.TryParse(Environment.GetEnvironmentVariable(name), out var value) && value >= 0 ? value : defaultValue;
+        }
 
         public PendingReleaseService(IIndexerStatusService indexerStatusService,
                                     IPendingReleaseRepository repository,
@@ -63,7 +78,9 @@ namespace NzbDrone.Core.Download.Pending
                                     IRemoteEpisodeAggregationService aggregationService,
                                     IDownloadClientFactory downloadClientFactory,
                                     IIndexerFactory indexerFactory,
+                                    IProvideDownloadClient downloadClientProvider,
                                     IEventAggregator eventAggregator,
+                                    ICacheManager cacheManager,
                                     Logger logger)
         {
             _indexerStatusService = indexerStatusService;
@@ -77,7 +94,9 @@ namespace NzbDrone.Core.Download.Pending
             _aggregationService = aggregationService;
             _downloadClientFactory = downloadClientFactory;
             _indexerFactory = indexerFactory;
+            _downloadClientProvider = downloadClientProvider;
             _eventAggregator = eventAggregator;
+            _queueEpisodes = cacheManager.GetCache<RemoteEpisode>(GetType(), "queueEpisodes");
             _logger = logger;
         }
 
@@ -153,7 +172,14 @@ namespace NzbDrone.Core.Download.Pending
 
         public List<ReleaseInfo> GetPending()
         {
-            var releases = _repository.All().Select(p =>
+            var pending = _repository.All().ToList();
+
+            if (pending.Any())
+            {
+                pending = SelectForRetry(FilterBlockedIndexers(pending));
+            }
+
+            return pending.Select(p =>
             {
                 var release = p.Release;
 
@@ -161,13 +187,6 @@ namespace NzbDrone.Core.Download.Pending
 
                 return release;
             }).ToList();
-
-            if (releases.Any())
-            {
-                releases = FilterBlockedIndexers(releases);
-            }
-
-            return releases;
         }
 
         public List<RemoteEpisode> GetPendingRemoteEpisodes(int seriesId)
@@ -181,13 +200,15 @@ namespace NzbDrone.Core.Download.Pending
 
             var nextRssSync = new Lazy<DateTime>(() => _taskManager.GetNextExecution(typeof(RssSyncCommand)));
 
-            var pendingReleases = IncludeRemoteEpisodes(_repository.WithoutFallback());
+            var downloadClientNames = new Dictionary<int, string>();
+
+            var pendingReleases = IncludeQueueEpisodes(_repository.WithoutFallback());
 
             foreach (var pendingRelease in pendingReleases)
             {
                 if (pendingRelease.RemoteEpisode.Episodes.Empty())
                 {
-                    var noEpisodeItem = GetQueueItem(pendingRelease, nextRssSync, null);
+                    var noEpisodeItem = GetQueueItem(pendingRelease, nextRssSync, downloadClientNames, null);
 
                     noEpisodeItem.ErrorMessage = "Unable to find matching episode(s)";
 
@@ -198,7 +219,7 @@ namespace NzbDrone.Core.Download.Pending
 
                 foreach (var episode in pendingRelease.RemoteEpisode.Episodes)
                 {
-                    queued.Add(GetQueueItem(pendingRelease, nextRssSync, episode));
+                    queued.Add(GetQueueItem(pendingRelease, nextRssSync, downloadClientNames, episode));
                 }
             }
 
@@ -248,11 +269,111 @@ namespace NzbDrone.Core.Download.Pending
                                  .ToLookup(v => v.Episode.Id, v => v.PendingRelease);
         }
 
-        private List<ReleaseInfo> FilterBlockedIndexers(List<ReleaseInfo> releases)
+        // fork33: every release returned here goes through all decision checks, which takes minutes for a few thousand of them.
+        // Releases held for an unavailable client are left out while that client is paused and come back in batches afterwards.
+        private List<PendingRelease> SelectForRetry(List<PendingRelease> releases)
+        {
+            var episodes = releases.GroupBy(GetEpisodeKey).ToList();
+            var held = episodes.Where(g => g.Any(p => p.Reason == PendingReleaseReason.DownloadClientUnavailable)).ToList();
+
+            if (held.Empty())
+            {
+                return releases;
+            }
+
+            var pausedProtocols = releases.Select(p => p.Release.DownloadProtocol)
+                                          .Distinct()
+                                          .Where(_downloadClientProvider.IsProtocolPaused)
+                                          .ToHashSet();
+
+            var ready = held.Select(g => g.Where(p => !pausedProtocols.Contains(p.Release.DownloadProtocol)).ToList())
+                            .Where(g => g.Any())
+                            .Select(g => new { FirstId = g.Min(p => p.Id), Releases = g })
+                            .OrderBy(g => g.FirstId)
+                            .ToList();
+
+            var limit = RetryLimit;
+            var selected = ready;
+
+            if (limit > 0 && ready.Count > limit)
+            {
+                // Continue after the last batch, so episodes that stay pending can't block the ones behind them.
+                selected = ready.Where(g => g.FirstId > _lastRetriedId)
+                                .Concat(ready.Where(g => g.FirstId <= _lastRetriedId))
+                                .Take(limit)
+                                .ToList();
+
+                _lastRetriedId = selected.Last().FirstId;
+            }
+
+            _logger.Info("Retrying {0} of {1} episodes held for an unavailable download client", selected.Count, held.Count);
+
+            return episodes.Except(held)
+                           .SelectMany(g => g)
+                           .Concat(selected.SelectMany(g => g.Releases))
+                           .ToList();
+        }
+
+        private static string GetEpisodeKey(PendingRelease release)
+        {
+            var info = release.ParsedEpisodeInfo;
+
+            if (info == null)
+            {
+                return release.SeriesId.ToString();
+            }
+
+            return string.Join("|",
+                               release.SeriesId,
+                               info.SeasonNumber,
+                               string.Join(",", info.EpisodeNumbers ?? Array.Empty<int>()),
+                               string.Join(",", info.AbsoluteEpisodeNumbers ?? Array.Empty<int>()),
+                               info.AirDate);
+        }
+
+        // fork33: the queue is polled all the time and mapping a release again on every call takes minutes with a thousand of them.
+        private List<PendingRelease> IncludeQueueEpisodes(List<PendingRelease> releases)
+        {
+            var missing = new List<PendingRelease>();
+            var result = new List<PendingRelease>();
+
+            foreach (var release in releases)
+            {
+                var remoteEpisode = _queueEpisodes.Find(GetQueueCacheKey(release));
+
+                if (remoteEpisode == null)
+                {
+                    missing.Add(release);
+                    continue;
+                }
+
+                release.RemoteEpisode = remoteEpisode;
+                result.Add(release);
+            }
+
+            foreach (var release in IncludeRemoteEpisodes(missing))
+            {
+                if (release.RemoteEpisode.Episodes.Any())
+                {
+                    _queueEpisodes.Set(GetQueueCacheKey(release), release.RemoteEpisode, TimeSpan.FromMinutes(10));
+                }
+
+                result.Add(release);
+            }
+
+            return result;
+        }
+
+        private static string GetQueueCacheKey(PendingRelease release)
+        {
+            return $"{release.Id}-{release.Title}";
+        }
+
+        private List<PendingRelease> FilterBlockedIndexers(List<PendingRelease> releases)
         {
             var blockedIndexers = new HashSet<int>(_indexerStatusService.GetBlockedProviders().Select(v => v.ProviderId));
 
-            return releases.Where(release => !blockedIndexers.Contains(release.IndexerId)).ToList();
+            return releases.Where(p => !blockedIndexers.Contains(p.Release.IndexerId)).ToList();
         }
 
         private List<PendingRelease> GetPendingReleases()
@@ -346,7 +467,7 @@ namespace NzbDrone.Core.Download.Pending
             return result;
         }
 
-        private Queue.Queue GetQueueItem(PendingRelease pendingRelease, Lazy<DateTime> nextRssSync, Episode episode)
+        private Queue.Queue GetQueueItem(PendingRelease pendingRelease, Lazy<DateTime> nextRssSync, Dictionary<int, string> downloadClientNames, Episode episode)
         {
             var ect = pendingRelease.Release.PublishDate.AddMinutes(GetDelay(pendingRelease.RemoteEpisode));
 
@@ -366,14 +487,18 @@ namespace NzbDrone.Core.Download.Pending
                 timeLeft = TimeSpan.Zero;
             }
 
-            string downloadClientName = null;
-            var indexer = _indexerFactory.Find(pendingRelease.Release.IndexerId);
-
-            if (indexer is { DownloadClientId: > 0 })
+            if (!downloadClientNames.TryGetValue(pendingRelease.Release.IndexerId, out var downloadClientName))
             {
-                var downloadClient = _downloadClientFactory.Find(indexer.DownloadClientId);
+                var indexer = _indexerFactory.Find(pendingRelease.Release.IndexerId);
 
-                downloadClientName = downloadClient?.Name;
+                if (indexer is { DownloadClientId: > 0 })
+                {
+                    var downloadClient = _downloadClientFactory.Find(indexer.DownloadClientId);
+
+                    downloadClientName = downloadClient?.Name;
+                }
+
+                downloadClientNames[pendingRelease.Release.IndexerId] = downloadClientName;
             }
 
             var queue = new Queue.Queue
@@ -427,7 +552,7 @@ namespace NzbDrone.Core.Download.Pending
 
         private int GetDelay(RemoteEpisode remoteEpisode)
         {
-            var delayProfile = _delayProfileService.AllForTags(remoteEpisode.Series.Tags).OrderBy(d => d.Order).First();
+            var delayProfile = _delayProfileService.BestForTags(remoteEpisode.Series.Tags);
             var delay = delayProfile.GetProtocolDelay(remoteEpisode.Release.DownloadProtocol);
             var minimumAge = _configService.MinimumAge;
 
@@ -468,12 +593,20 @@ namespace NzbDrone.Core.Download.Pending
 
         private void RemoveRejected(List<DownloadDecision> rejected)
         {
+            if (rejected.Empty())
+            {
+                return;
+            }
+
             _logger.Debug("Removing failed releases from pending");
-            var pending = GetPendingReleases();
+
+            // fork33: matching only needs the stored release, not its series and episodes.
+            var pending = _repository.All().ToLookup(p => p.Title);
 
             foreach (var rejectedRelease in rejected)
             {
-                var matching = pending.Where(MatchingReleasePredicate(rejectedRelease.RemoteEpisode.Release));
+                var release = rejectedRelease.RemoteEpisode.Release;
+                var matching = pending[release.Title].Where(MatchingReleasePredicate(release));
 
                 foreach (var pendingRelease in matching)
                 {

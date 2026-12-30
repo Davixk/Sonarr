@@ -221,8 +221,13 @@ namespace NzbDrone.Core.Jobs
 
                 var cached = _cache.Find(scheduledTask.TypeName);
 
-                cached.LastExecution = lastExecution;
-                cached.LastStartTime = startTime;
+                // fork33: a command requeued at startup can finish before ApplicationStartedEvent fills the cache.
+                // The new times are in the database by now, so there is nothing to lose here.
+                if (cached != null)
+                {
+                    cached.LastExecution = lastExecution;
+                    cached.LastStartTime = startTime;
+                }
             }
         }
 

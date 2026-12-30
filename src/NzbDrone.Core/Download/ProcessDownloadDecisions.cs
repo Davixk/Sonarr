@@ -19,17 +19,25 @@ namespace NzbDrone.Core.Download
 
     public class ProcessDownloadDecisions : IProcessDownloadDecisions
     {
+        private const int DEFAULT_MAX_PARKED_PER_EPISODE = 5;
+
         private readonly IDownloadService _downloadService;
+        private readonly IProvideDownloadClient _downloadClientProvider;
         private readonly IPrioritizeDownloadDecision _prioritizeDownloadDecision;
         private readonly IPendingReleaseService _pendingReleaseService;
         private readonly Logger _logger;
 
+        // fork33: how many results of one search are kept per episode while the download client is unavailable (0 = all of them).
+        public static int MaxParkedPerEpisode => PendingReleaseService.GetLimit("PENDING_MAX_PER_EPISODE", DEFAULT_MAX_PARKED_PER_EPISODE);
+
         public ProcessDownloadDecisions(IDownloadService downloadService,
+                                        IProvideDownloadClient downloadClientProvider,
                                         IPrioritizeDownloadDecision prioritizeDownloadDecision,
                                         IPendingReleaseService pendingReleaseService,
                                         Logger logger)
         {
             _downloadService = downloadService;
+            _downloadClientProvider = downloadClientProvider;
             _prioritizeDownloadDecision = prioritizeDownloadDecision;
             _pendingReleaseService = pendingReleaseService;
             _logger = logger;
@@ -47,6 +55,9 @@ namespace NzbDrone.Core.Download
 
             var usenetFailed = false;
             var torrentFailed = false;
+
+            var maxParkedPerEpisode = MaxParkedPerEpisode;
+            var parkedPerEpisode = new Dictionary<int, int>();
 
             foreach (var report in prioritizedDecisions)
             {
@@ -67,7 +78,7 @@ namespace NzbDrone.Core.Download
                 if ((downloadProtocol == DownloadProtocol.Usenet && usenetFailed) ||
                     (downloadProtocol == DownloadProtocol.Torrent && torrentFailed))
                 {
-                    PreparePending(pendingAddQueue, grabbed, pending, report, PendingReleaseReason.DownloadClientUnavailable);
+                    ParkUnavailable(report);
                     continue;
                 }
 
@@ -95,7 +106,7 @@ namespace NzbDrone.Core.Download
 
                     case ProcessedDecisionResult.Failed:
                         {
-                            PreparePending(pendingAddQueue, grabbed, pending, report, PendingReleaseReason.DownloadClientUnavailable);
+                            ParkUnavailable(report);
 
                             if (downloadProtocol == DownloadProtocol.Usenet)
                             {
@@ -122,6 +133,25 @@ namespace NzbDrone.Core.Download
             }
 
             return new ProcessedDecisions(grabbed, pending, rejected);
+
+            void ParkUnavailable(DownloadDecision report)
+            {
+                var episodes = report.RemoteEpisode.Episodes;
+
+                // Best results come first. Once every episode has enough of them the rest would only pile up.
+                // Releases that are already stored are left alone.
+                if (maxParkedPerEpisode > 0 && !IsHeldRelease(report) && episodes.All(e => parkedPerEpisode.GetValueOrDefault(e.Id) >= maxParkedPerEpisode))
+                {
+                    return;
+                }
+
+                foreach (var episode in episodes)
+                {
+                    parkedPerEpisode[episode.Id] = parkedPerEpisode.GetValueOrDefault(episode.Id) + 1;
+                }
+
+                PreparePending(pendingAddQueue, grabbed, pending, report, PendingReleaseReason.DownloadClientUnavailable);
+            }
         }
 
         public async Task<ProcessedDecisionResult> ProcessDecision(DownloadDecision decision, int? downloadClientId)
@@ -164,6 +194,12 @@ namespace NzbDrone.Core.Download
             return (decision.Approved || decision.TemporarilyRejected) && decision.RemoteEpisode.Episodes.Any();
         }
 
+        // Releases that come back from the pending list because no download client could take them earlier.
+        private static bool IsHeldRelease(DownloadDecision decision)
+        {
+            return decision.RemoteEpisode.Release.PendingReleaseReason is PendingReleaseReason.DownloadClientUnavailable or PendingReleaseReason.Fallback;
+        }
+
         private bool IsEpisodeProcessed(List<DownloadDecision> decisions, DownloadDecision report)
         {
             var episodeIds = report.RemoteEpisode.Episodes.Select(e => e.Id).ToList();
@@ -198,6 +234,13 @@ namespace NzbDrone.Core.Download
             var remoteEpisode = decision.RemoteEpisode;
             var remoteIndexer = remoteEpisode.Release.Indexer;
 
+            // fork33: don't spend an indexer grab on a client that just said it can't take anything.
+            if (!downloadClientId.HasValue && _downloadClientProvider.IsGrabPaused(remoteEpisode.Release.DownloadProtocol, remoteEpisode.Release.IndexerId, remoteEpisode.Series?.Tags))
+            {
+                _logger.Debug("Download client is paused, storing release '{0}' from Indexer {1} until later.", remoteEpisode, remoteIndexer);
+                return ProcessedDecisionResult.Failed;
+            }
+
             try
             {
                 _logger.Trace("Grabbing release '{0}' from Indexer {1} at priority {2}.", remoteEpisode, remoteIndexer, remoteEpisode.Release.IndexerPriority);
@@ -216,6 +259,12 @@ namespace NzbDrone.Core.Download
                 {
                     _logger.Debug(ex, "Failed to send release '{0}' from Indexer {1} to download client, storing until later.", remoteEpisode, remoteIndexer);
                     return ProcessedDecisionResult.Failed;
+                }
+                else if (IsHeldRelease(decision) && ex is DownloadClientException or DownloadClientRejectedReleaseException or ReleaseBlockedException or InvalidNzbException)
+                {
+                    // fork33: refused for good. Without this it stays pending and is sent again on every RSS sync for two weeks.
+                    _logger.Warn(ex, "Held release '{0}' from Indexer {1} was refused, dropping it.", remoteEpisode, remoteIndexer);
+                    return ProcessedDecisionResult.Rejected;
                 }
                 else
                 {

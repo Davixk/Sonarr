@@ -255,5 +255,39 @@ namespace NzbDrone.Core.Test.Download
             mockTorrent.Verify(c => c.Download(It.IsAny<RemoteEpisode>(), It.IsAny<IIndexer>()), Times.Once());
             mockUsenet.Verify(c => c.Download(It.IsAny<RemoteEpisode>(), It.IsAny<IIndexer>()), Times.Never());
         }
+
+        [Test]
+        public void should_pause_the_client_when_it_cant_take_downloads()
+        {
+            var mock = WithUsenetClient();
+            mock.Setup(s => s.Download(It.IsAny<RemoteEpisode>(), It.IsAny<IIndexer>()))
+                .Throws(new DownloadClientRefusingException("{0}", new Exception(), "503"));
+
+            Assert.ThrowsAsync<DownloadClientRefusingException>(async () => await Subject.DownloadReport(_parseResult, null));
+
+            Mocker.GetMock<IDownloadClientGrabPauseService>().Verify(v => v.RecordRefused(mock.Object.Definition.Id), Times.Once());
+            Mocker.GetMock<IDownloadClientGrabPauseService>().Verify(v => v.RecordAccepted(It.IsAny<int>()), Times.Never());
+        }
+
+        [Test]
+        public async Task should_end_the_pause_when_the_client_accepts_a_grab()
+        {
+            var mock = WithUsenetClient();
+
+            await Subject.DownloadReport(_parseResult, null);
+
+            Mocker.GetMock<IDownloadClientGrabPauseService>().Verify(v => v.RecordAccepted(mock.Object.Definition.Id), Times.Once());
+        }
+
+        [Test]
+        public void should_not_pause_the_client_when_it_refuses_one_release()
+        {
+            WithUsenetClient().Setup(s => s.Download(It.IsAny<RemoteEpisode>(), It.IsAny<IIndexer>()))
+                              .Throws(new DownloadClientException("422"));
+
+            Assert.ThrowsAsync<DownloadClientException>(async () => await Subject.DownloadReport(_parseResult, null));
+
+            Mocker.GetMock<IDownloadClientGrabPauseService>().Verify(v => v.RecordRefused(It.IsAny<int>()), Times.Never());
+        }
     }
 }

@@ -325,5 +325,75 @@ namespace NzbDrone.Core.Test.Download
 
             Assert.Throws<DownloadClientUnavailableException>(() => Subject.GetDownloadClient(DownloadProtocol.Torrent, 1));
         }
+
+        private void GivenPausedClients(params int[] ids)
+        {
+            Mocker.GetMock<IDownloadClientGrabPauseService>()
+                  .Setup(v => v.GetPausedClients())
+                  .Returns(new HashSet<int>(ids));
+        }
+
+        [Test]
+        public void should_prefer_a_client_that_is_not_paused()
+        {
+            WithUsenetClient();
+            WithUsenetClient();
+            GivenPausedClients(1);
+
+            Subject.GetDownloadClient(DownloadProtocol.Usenet).Definition.Id.Should().Be(2);
+            Subject.GetDownloadClient(DownloadProtocol.Usenet).Definition.Id.Should().Be(2);
+            Subject.IsGrabPaused(DownloadProtocol.Usenet).Should().BeFalse();
+        }
+
+        [Test]
+        public void should_be_paused_when_every_client_of_the_protocol_is_paused()
+        {
+            WithUsenetClient();
+            WithTorrentClient();
+            GivenPausedClients(1);
+
+            Subject.IsGrabPaused(DownloadProtocol.Usenet).Should().BeTrue();
+            Subject.IsGrabPaused(DownloadProtocol.Torrent).Should().BeFalse();
+            Subject.IsProtocolPaused(DownloadProtocol.Usenet).Should().BeTrue();
+            Subject.IsProtocolPaused(DownloadProtocol.Torrent).Should().BeFalse();
+        }
+
+        [Test]
+        public void should_still_return_a_paused_client_for_a_manual_grab()
+        {
+            WithUsenetClient();
+            GivenPausedClients(1);
+
+            Subject.GetDownloadClient(DownloadProtocol.Usenet).Definition.Id.Should().Be(1);
+        }
+
+        [Test]
+        public void should_not_return_a_paused_client_for_a_held_release()
+        {
+            WithUsenetClient();
+            GivenPausedClients(1);
+
+            Assert.Throws<DownloadClientUnavailableException>(() => Subject.GetDownloadClient(DownloadProtocol.Usenet, 0, true));
+        }
+
+        [Test]
+        public void should_only_look_at_clients_with_matching_tags_for_the_pause()
+        {
+            WithUsenetClient(0, new HashSet<int> { 5 });
+            WithUsenetClient();
+            GivenPausedClients(1);
+
+            Subject.IsGrabPaused(DownloadProtocol.Usenet, 0, new HashSet<int> { 5 }).Should().BeTrue();
+            Subject.IsProtocolPaused(DownloadProtocol.Usenet).Should().BeFalse();
+            Subject.IsGrabPaused(DownloadProtocol.Usenet).Should().BeFalse();
+        }
+
+        [Test]
+        public void should_not_be_paused_without_any_client()
+        {
+            GivenPausedClients(1);
+
+            Subject.IsGrabPaused(DownloadProtocol.Usenet).Should().BeFalse();
+        }
     }
 }

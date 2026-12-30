@@ -321,5 +321,96 @@ namespace NzbDrone.Core.Test.Download.DownloadApprovedReportsTests
 
             ExceptionVerification.ExpectedWarns(2);
         }
+
+        private DownloadDecision GivenRelease(int episodeId, DownloadProtocol protocol = DownloadProtocol.Usenet, PendingReleaseReason? heldFor = null)
+        {
+            var remoteEpisode = GetRemoteEpisode(new List<Episode> { GetEpisode(episodeId) }, new QualityModel(Quality.HDTV720p), protocol);
+            remoteEpisode.Release.PendingReleaseReason = heldFor;
+
+            return new DownloadDecision(remoteEpisode);
+        }
+
+        private void GivenPausedUsenet()
+        {
+            Mocker.GetMock<IProvideDownloadClient>()
+                  .Setup(s => s.IsGrabPaused(DownloadProtocol.Usenet, It.IsAny<int>(), It.IsAny<HashSet<int>>()))
+                  .Returns(true);
+        }
+
+        private void VerifyParked(int count)
+        {
+            Mocker.GetMock<IPendingReleaseService>()
+                  .Verify(v => v.AddMany(It.Is<List<Tuple<DownloadDecision, PendingReleaseReason>>>(l => l.Count == count)), Times.Once());
+        }
+
+        [Test]
+        public async Task should_park_usenet_without_trying_and_still_try_torrents_during_a_pause()
+        {
+            GivenPausedUsenet();
+
+            var usenet = GivenRelease(1);
+            var torrent = GivenRelease(2, DownloadProtocol.Torrent);
+
+            var result = await Subject.ProcessDecisions(new List<DownloadDecision> { usenet, torrent });
+
+            result.Grabbed.Should().Equal(torrent);
+            result.Pending.Should().Equal(usenet);
+            Mocker.GetMock<IDownloadService>().Verify(v => v.DownloadReport(usenet.RemoteEpisode, null), Times.Never());
+        }
+
+        [Test]
+        public async Task should_try_a_pushed_release_with_a_chosen_client_during_a_pause()
+        {
+            GivenPausedUsenet();
+
+            (await Subject.ProcessDecision(GivenRelease(1), 3)).Should().Be(ProcessedDecisionResult.Grabbed);
+        }
+
+        [Test]
+        public async Task should_keep_a_limited_number_of_results_per_episode_while_unavailable()
+        {
+            GivenPausedUsenet();
+
+            var decisions = new List<DownloadDecision>();
+
+            for (var i = 0; i < 20; i++)
+            {
+                decisions.Add(GivenRelease(1));
+                decisions.Add(GivenRelease(2));
+            }
+
+            await Subject.ProcessDecisions(decisions);
+
+            VerifyParked(10);
+        }
+
+        [Test]
+        public async Task should_drop_a_held_release_the_client_refuses_for_good()
+        {
+            Mocker.GetMock<IDownloadService>()
+                  .Setup(s => s.DownloadReport(It.IsAny<RemoteEpisode>(), null))
+                  .Throws(new DownloadClientException("422"));
+
+            var held = GivenRelease(1, heldFor: PendingReleaseReason.DownloadClientUnavailable);
+
+            var result = await Subject.ProcessDecisions(new List<DownloadDecision> { held });
+
+            result.Rejected.Should().Equal(held);
+            ExceptionVerification.ExpectedWarns(1);
+        }
+
+        [Test]
+        public async Task should_not_reject_a_new_release_the_client_refuses()
+        {
+            Mocker.GetMock<IDownloadService>()
+                  .Setup(s => s.DownloadReport(It.IsAny<RemoteEpisode>(), null))
+                  .Throws(new DownloadClientException("422"));
+
+            var result = await Subject.ProcessDecisions(new List<DownloadDecision> { GivenRelease(1) });
+
+            result.Rejected.Should().BeEmpty();
+            result.Pending.Should().BeEmpty();
+            ExceptionVerification.ExpectedWarns(1);
+        }
     }
 }

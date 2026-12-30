@@ -196,6 +196,10 @@ namespace NzbDrone.Core.Download.Clients.Sabnzbd
             {
                 response = _httpClient.Execute(httpRequest);
             }
+            catch (HttpException ex) when (ex.Response.StatusCode == HttpStatusCode.ServiceUnavailable)
+            {
+                throw new DownloadClientRefusingException("SABnzbd can't take downloads right now, {0}", ex, ex.Message);
+            }
             catch (HttpException ex)
             {
                 throw new DownloadClientException("Unable to connect to SABnzbd, {0}", ex, ex.Message);

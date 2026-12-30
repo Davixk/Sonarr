@@ -24,6 +24,7 @@ namespace NzbDrone.Core.Download
     {
         private readonly IProvideDownloadClient _downloadClientProvider;
         private readonly IDownloadClientStatusService _downloadClientStatusService;
+        private readonly IDownloadClientGrabPauseService _grabPauseService;
         private readonly IIndexerFactory _indexerFactory;
         private readonly IIndexerStatusService _indexerStatusService;
         private readonly IRateLimitService _rateLimitService;
@@ -33,6 +34,7 @@ namespace NzbDrone.Core.Download
 
         public DownloadService(IProvideDownloadClient downloadClientProvider,
                                IDownloadClientStatusService downloadClientStatusService,
+                               IDownloadClientGrabPauseService grabPauseService,
                                IIndexerFactory indexerFactory,
                                IIndexerStatusService indexerStatusService,
                                IRateLimitService rateLimitService,
@@ -42,6 +44,7 @@ namespace NzbDrone.Core.Download
         {
             _downloadClientProvider = downloadClientProvider;
             _downloadClientStatusService = downloadClientStatusService;
+            _grabPauseService = grabPauseService;
             _indexerFactory = indexerFactory;
             _indexerStatusService = indexerStatusService;
             _rateLimitService = rateLimitService;
@@ -97,7 +100,13 @@ namespace NzbDrone.Core.Download
             {
                 downloadClientId = await downloadClient.Download(remoteEpisode, indexer);
                 _downloadClientStatusService.RecordSuccess(downloadClient.Definition.Id);
+                _grabPauseService.RecordAccepted(downloadClient.Definition.Id);
                 _indexerStatusService.RecordSuccess(remoteEpisode.Release.IndexerId);
+            }
+            catch (DownloadClientRefusingException)
+            {
+                _grabPauseService.RecordRefused(downloadClient.Definition.Id);
+                throw;
             }
             catch (ReleaseUnavailableException)
             {

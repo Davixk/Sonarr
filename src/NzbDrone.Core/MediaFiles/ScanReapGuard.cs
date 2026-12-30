@@ -5,6 +5,8 @@ using System.Linq;
 using NLog;
 using NzbDrone.Common.Disk;
 using NzbDrone.Core.Datastore;
+using NzbDrone.Core.Download;
+using NzbDrone.Core.Download.Pending;
 using NzbDrone.Core.Lifecycle;
 using NzbDrone.Core.MediaFiles.EpisodeImport;
 using NzbDrone.Core.Messaging.Events;
@@ -100,12 +102,14 @@ namespace NzbDrone.Core.MediaFiles
 
             // Overlay-loaded proof: this line exists only in the patched core, so the wording is identical
             // across both forks and can be grepped to confirm the overlay loaded.
-            _logger.Info("fork32 config: dangling-symlink reaper {0} (storage health via target walk-up, ENOENT-gap aware), cleanup empty-enum bail on, SQLITE_BUSY_TIMEOUT={1}ms, probe kill-on-timeout on (all spawn sites), IMPORT_PROBE_THREADS={2} IMPORT_PROBE_TIMEOUT={3}s IMPORT_PROBE_TIMEOUT_STRIKES={4}; DV enforcement: import gate + reliable remote re-probe + scan backstop (blocklist on exclusion); unparseable-media import refusal on, single-rejection import retry cap on, expired-cache sweep on, history paging index on, shared search episodes on",
+            _logger.Info("fork33 config: dangling-symlink reaper {0} (storage health via target walk-up, ENOENT-gap aware), cleanup empty-enum bail on, SQLITE_BUSY_TIMEOUT={1}ms, probe kill-on-timeout on (all spawn sites), IMPORT_PROBE_THREADS={2} IMPORT_PROBE_TIMEOUT={3}s IMPORT_PROBE_TIMEOUT_STRIKES={4}; DV enforcement: import gate + reliable remote re-probe + scan backstop (blocklist on exclusion); unparseable-media import refusal on, single-rejection import retry cap on, expired-cache sweep on, history paging index on, shared search episodes on, SABnzbd 503 grab pause on, PENDING_RETRY_LIMIT={5} PENDING_MAX_PER_EPISODE={6}",
                 _reaperEnabled ? "ENABLED" : "disabled",
                 ConnectionStringFactory.GetBusyTimeout(),
                 ImportProbePool.GetDegreeOfParallelism(),
                 (int)ImportProbePool.GetTimeout().TotalSeconds,
-                ImportProbePool.GetTimeoutStrikes());
+                ImportProbePool.GetTimeoutStrikes(),
+                PendingReleaseService.RetryLimit,
+                ProcessDownloadDecisions.MaxParkedPerEpisode);
         }
 
         private void EnsureInitialized()
